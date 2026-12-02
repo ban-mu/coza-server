@@ -16,11 +16,11 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
+from ..agent import stream_agent
 from ..config import settings
-from ..llm import stream_answer
 from ..rag import retrieve
 from ..schemas import ChatRequest
-from ..security import CurrentUser, get_current_user
+from ..security import CurrentUser, get_internal_or_user
 from ..sse import SSE_HEADERS, sse
 
 router = APIRouter(tags=["chat"])
@@ -75,7 +75,7 @@ async def _rag_context(turns: list[dict[str, str]], enabled: bool) -> str:
 @router.post("/api/chat")
 async def chat_stream(
     body: ChatRequest,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_internal_or_user),
 ) -> StreamingResponse:
     turns = _normalize(body)
     if not turns:
@@ -84,7 +84,7 @@ async def chat_stream(
     async def event_stream() -> AsyncIterator[str]:
         context = await _rag_context(turns, body.useRag)
         try:
-            async for event in stream_answer(turns, rag_context=context):
+            async for event in stream_agent(turns, rag_context=context):
                 yield sse(event)
             yield sse({"type": "done"})
         except asyncio.CancelledError:
@@ -115,9 +115,13 @@ def _chunk_payload(
 @router.post("/v1/chat/completions")
 async def openai_chat(
     payload: dict[str, Any] = Body(...),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_internal_or_user),
 ) -> Any:
-    """Electron Provider 直接调用：OpenAI 兼容的流式 / 非流式响应。"""
+    """Electron Provider 直接调用：OpenAI 兼容的流式 / 非流式响应。
+
+    服务端会跑完整的 Agent 循环；工具步骤通过 `coza` 扩展字段下发，
+    标准客户端只看 choices/delta，不会受影响。
+    """
     turns = _to_turns(payload.get("messages") or [])
     if not turns:
         raise HTTPException(status_code=400, detail="messages 不能为空")
@@ -125,11 +129,13 @@ async def openai_chat(
     model = payload.get("model") or settings.llm_model
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
+    use_rag = bool((payload.get("coza") or {}).get("useRag", settings.agent_use_rag))
+    context = await _rag_context(turns, use_rag)
 
     if not payload.get("stream"):
         text = ""
         metrics: dict[str, Any] = {}
-        async for event in stream_answer(turns):
+        async for event in stream_agent(turns, rag_context=context):
             if event["type"] == "text":
                 text += event["content"]
             elif event["type"] == "metrics":
@@ -157,13 +163,18 @@ async def openai_chat(
         metrics: dict[str, Any] = {}
         yield sse(_chunk_payload(chunk_id, created, model, {"role": "assistant", "content": ""}))
         try:
-            async for event in stream_answer(turns):
+            async for event in stream_agent(turns, rag_context=context):
                 if event["type"] == "text":
                     yield sse(
                         _chunk_payload(chunk_id, created, model, {"content": event["content"]})
                     )
                 elif event["type"] == "metrics":
                     metrics = event
+                else:
+                    # tool_call / tool_result：标准 delta 留空，工具信息放 coza 扩展字段
+                    chunk = _chunk_payload(chunk_id, created, model, {})
+                    chunk["coza"] = event
+                    yield sse(chunk)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

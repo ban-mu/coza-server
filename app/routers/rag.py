@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Up
 from .. import rag
 from ..config import settings
 from ..schemas import RagDocMeta, UploadJob
-from ..security import CurrentUser, get_current_user
+from ..security import CurrentUser, get_internal_or_user
 
 router = APIRouter(tags=["rag"])
 
@@ -46,7 +46,7 @@ def _run_ingest(job_id: str, path: str, name: str) -> None:
 async def upload(
     background: BackgroundTasks,
     file: UploadFile = File(...),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_internal_or_user),
 ) -> UploadJob:
     settings.ensure_dirs()
     job_id = uuid.uuid4().hex[:12]
@@ -61,7 +61,7 @@ async def upload(
 
 
 @router.get("/api/upload/{job_id}", response_model=UploadJob)
-def upload_status(job_id: str, user: CurrentUser = Depends(get_current_user)) -> UploadJob:
+def upload_status(job_id: str, user: CurrentUser = Depends(get_internal_or_user)) -> UploadJob:
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -69,16 +69,16 @@ def upload_status(job_id: str, user: CurrentUser = Depends(get_current_user)) ->
 
 
 @router.get("/api/rag/documents", response_model=list[RagDocMeta])
-def documents(user: CurrentUser = Depends(get_current_user)) -> list[RagDocMeta]:
+def documents(user: CurrentUser = Depends(get_internal_or_user)) -> list[RagDocMeta]:
     return [RagDocMeta(**{key: doc[key] for key in RagDocMeta.model_fields}) for doc in rag.list_documents()]
 
 
 @router.delete("/api/rag/documents/{doc_id}")
-def delete_document(doc_id: str, user: CurrentUser = Depends(get_current_user)) -> dict[str, bool]:
+def delete_document(doc_id: str, user: CurrentUser = Depends(get_internal_or_user)) -> dict[str, bool]:
     return {"ok": rag.remove_document(doc_id)}
 
 
 @router.post("/api/rag/clear")
-def clear_documents(user: CurrentUser = Depends(get_current_user)) -> dict[str, bool]:
+def clear_documents(user: CurrentUser = Depends(get_internal_or_user)) -> dict[str, bool]:
     rag.clear_documents()
     return {"ok": True}

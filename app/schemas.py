@@ -33,7 +33,7 @@ class ChatRequest(BaseModel):
 
     - message：单轮提问（RAG 场景常用）
     - messages：多轮历史（OpenAI 风格）
-    - useRag：是否在回答前检索 Chroma
+    - useRag：是否在回答前检索知识库
     """
 
     message: str | None = None

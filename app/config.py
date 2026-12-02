@@ -29,13 +29,21 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_model: str = "text-embedding-v3"
 
-    chroma_dir: str = "./data/chroma"
+    vector_store_path: str = "./data/vectors.json"
     upload_dir: str = "./data/uploads"
     registry_path: str = "./data/rag_docs.json"
 
     chunk_size: int = 500
     chunk_overlap: int = 50
     rag_top_k: int = 4
+
+    # 内部调用：网关转发时校验此 Token，命中则信任 X-User-Name，不再验用户 JWT
+    internal_token: str = ""
+
+    # Agent 循环
+    agent_max_steps: int = 6
+    agent_tool_timeout: float = 15.0
+    agent_use_rag: bool = True
 
     cors_origins: str = "*"
 
@@ -44,8 +52,8 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     def ensure_dirs(self) -> None:
-        for directory in (self.chroma_dir, self.upload_dir):
-            Path(directory).mkdir(parents=True, exist_ok=True)
+        Path(self.upload_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.vector_store_path).parent.mkdir(parents=True, exist_ok=True)
         Path(self.registry_path).parent.mkdir(parents=True, exist_ok=True)
 
 

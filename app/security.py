@@ -6,7 +6,7 @@ Token 只在 Main 进程持有（文档一里程碑 3），这里负责签发与
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from pydantic import BaseModel
@@ -57,3 +57,15 @@ def get_current_user(
         displayName=display_name,
         role=payload.get("role") or settings.demo_role,
     )
+
+
+def get_internal_or_user(
+    credential: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    x_internal_token: Optional[str] = Header(default=None),
+    x_user_name: Optional[str] = Header(default=None),
+) -> CurrentUser:
+    """网关内部调用优先：命中 INTERNAL_TOKEN 时信任 X-User-Name，否则回落用户 JWT。"""
+    if settings.internal_token and x_internal_token == settings.internal_token:
+        username = (x_user_name or "internal").strip() or "internal"
+        return CurrentUser(username=username, displayName=username, role="gateway")
+    return get_current_user(credential)

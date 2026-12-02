@@ -1,6 +1,7 @@
-"""RAG：文档解析 → 滑窗切分 → Embedding → Chroma 向量库 → 语义召回。
+"""RAG：文档解析 → 滑窗切分 → Embedding → 向量库 → 语义召回。
 
-对应文档一里程碑 4：PyPDFLoader + RecursiveCharacterTextSplitter + Chroma。
+向量库采用纯 Python 轻量实现（JSON 持久化 + numpy 余弦相似度），
+与客户端原有的轻量方案保持一致，避免 Chroma 在部分 Windows 环境下的原生崩溃。
 """
 
 import json
@@ -48,17 +49,25 @@ def _embeddings():
         model=settings.embedding_model,
         api_key=api_key,
         base_url=settings.embedding_base_url or settings.llm_base_url,
+        # DashScope 兼容层只接受原始字符串，关闭默认的 token 化预处理
+        check_embedding_ctx_length=False,
     )
 
 
-def _vectorstore():
-    from langchain_chroma import Chroma
+def _load_store() -> dict:
+    path = Path(settings.vector_store_path)
+    if not path.exists():
+        return {"model": settings.embedding_model, "items": []}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"model": settings.embedding_model, "items": []}
 
-    return Chroma(
-        collection_name="coast_docs",
-        embedding_function=_embeddings(),
-        persist_directory=settings.chroma_dir,
-    )
+
+def _save_store(store: dict) -> None:
+    path = Path(settings.vector_store_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- 解析与切分
@@ -96,11 +105,22 @@ def ingest_file(path: str, display_name: str) -> dict:
         raise ValueError("文档解析后没有可用文本")
 
     doc_id = uuid.uuid4().hex[:12]
-    ids = [f"{doc_id}-{index}" for index in range(len(chunks))]
-    metadatas = [
-        {"doc_id": doc_id, "source": display_name, "chunk": index} for index in range(len(chunks))
-    ]
-    _vectorstore().add_texts(chunks, ids=ids, metadatas=metadatas)
+    vectors = _embeddings().embed_documents(chunks)
+
+    store = _load_store()
+    for index, (chunk, vector) in enumerate(zip(chunks, vectors)):
+        store["items"].append(
+            {
+                "id": f"{doc_id}-{index}",
+                "doc_id": doc_id,
+                "source": display_name,
+                "chunk": index,
+                "text": chunk,
+                "vector": vector,
+            }
+        )
+    store["model"] = settings.embedding_model
+    _save_store(store)
 
     meta = {
         "id": doc_id,
@@ -109,7 +129,6 @@ def ingest_file(path: str, display_name: str) -> dict:
         "chunks": len(chunks),
         "chars": len(text),
         "addedAt": int(time.time() * 1000),
-        "ids": ids,
     }
     registry = _load_registry()
     registry[doc_id] = meta
@@ -121,10 +140,27 @@ def ingest_file(path: str, display_name: str) -> dict:
 def retrieve(query: str) -> str:
     if not query.strip() or not list_documents():
         return ""
-    documents = _vectorstore().similarity_search(query, k=settings.rag_top_k)
+    store = _load_store()
+    items = store.get("items") or []
+    if not items:
+        return ""
+
+    import numpy as np
+
+    query_vector = np.asarray(_embeddings().embed_query(query), dtype=np.float32)
+    matrix = np.asarray([item["vector"] for item in items], dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[1] != query_vector.shape[0]:
+        raise RuntimeError("向量维度与查询不一致，请清空知识库后重新上传文档")
+
+    query_norm = np.linalg.norm(query_vector) or 1.0
+    item_norms = np.linalg.norm(matrix, axis=1)
+    item_norms[item_norms == 0] = 1.0
+    scores = matrix @ query_vector / (item_norms * query_norm)
+
+    top_k = min(settings.rag_top_k, len(items))
+    top_indexes = np.argsort(scores)[::-1][:top_k]
     return "\n\n".join(
-        f"[{document.metadata.get('source', '未知来源')}] {document.page_content}"
-        for document in documents
+        f"[{items[index]['source']}] {items[index]['text']}" for index in top_indexes
     )
 
 
@@ -133,16 +169,13 @@ def remove_document(doc_id: str) -> bool:
     meta = registry.pop(doc_id, None)
     if not meta:
         return False
-    try:
-        _vectorstore().delete(ids=meta.get("ids") or [])
-    finally:
-        _save_registry(registry)
+    store = _load_store()
+    store["items"] = [item for item in store.get("items", []) if item.get("doc_id") != doc_id]
+    _save_store(store)
+    _save_registry(registry)
     return True
 
 
 def clear_documents() -> None:
-    try:
-        _vectorstore().delete_collection()
-    except Exception:  # 集合尚未创建时同样视为已清空
-        pass
+    _save_store({"model": settings.embedding_model, "items": []})
     _save_registry({})

@@ -8,7 +8,5 @@ python-multipart>=0.0.12
 langchain-core>=0.3
 langchain-openai>=0.2.14
 langchain-text-splitters>=0.3
-langchain-chroma>=0.1
 langchain-community>=0.3
-chromadb>=0.5
 pypdf>=5.1
